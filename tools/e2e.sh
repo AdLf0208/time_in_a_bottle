@@ -62,7 +62,7 @@ PORT=$CLONE/ports/tiab
 # same protocol). Neither the SDK layout nor the retired `.hnmod` leg leaves one
 # under the port, so the defaults are the shared pair of the *previous* pin only
 # as a fallback for the ctl; the game has no default.
-PIN_BIN=$CLONE/ports/_shared/bin/horizon-1d63e0a5
+PIN_BIN=$CLONE/ports/_shared/bin/horizon-7ec3f5b
 CTL=${CTL:-$PIN_BIN/horizon-ctl}
 GAME=${GAME:-}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
@@ -108,7 +108,14 @@ rm -f "$SOCK"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
-fail() { echo "FAIL: $*" >&2; ctl logs --lines 60 >&2 || true; exit 1; }
+fail() {
+    echo "FAIL: $*" >&2
+    ctl logs --lines 60 >&2 || true
+    # Repeat the verdict after the dump: check-slice.py reads a log's tail
+    # for its PASS/FAIL line, and 60 dump lines would bury the first one.
+    echo "FAIL: $*" >&2
+    exit 1
+}
 on_error() { echo "FAIL: line $1: '$2' exited $?" >&2; ctl logs --lines 40 >&2 || true; }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
@@ -322,9 +329,29 @@ info "$CX" 101 "$CZ" c
 echo "  bottle in the inventory (an unknown id is refused); A cook $a_COOK, B cook $b_COOK, C cook $c_COOK"
 
 echo "== B: carrying the bottle stores exactly one tick a game tick =="
+info "$AX" 101 0 bpre
+[ "$bpre_STORED" -gt 0 ] || fail "phase B needs a stored balance before the remove, has $bpre_STORED"
 say "tiab time remove @s 9999"
 info "$AX" 101 0 b0
-[ "$b0_STORED" = 0 ] || fail "the bottle still holds $b0_STORED stored ticks after the remove"
+# The remove->read window spans two ctl chats and info()'s wait/poll, so a
+# 20-tick accrual boundary can fall inside it and re-store 20 before the
+# read (Tier G run 49437713785: total 60->80, stored 20 — on slow lavapipe
+# that crossing is deterministic). Asserting stored==0 at window end is
+# therefore a timing race, not a product check. Account for the boundary
+# instead, with the same (t-1)/20 count spent_between uses:
+#   total delta == ACCRUED exactly  (accrual is exact; remove never touches
+#                                    total, upstream TiabCommand.java:91)
+#   b0_STORED <= ACCRUED            (everything stored at bpre was removed;
+#                                    only post-remove re-accrual may remain)
+# If the remove did nothing, b0_STORED would be bpre_STORED + ACCRUED,
+# which fails the second line because bpre_STORED > 0; a partial remove
+# fails the same way. The old exact-zero case is subsumed (0 <= ACCRUED).
+ACCRUED=$(( 20 * (((b0_T - 1) / 20) - ((bpre_T - 1) / 20)) ))
+[ $((b0_TOTAL - bpre_TOTAL)) -eq "$ACCRUED" ] \
+    || fail "total grew $((b0_TOTAL - bpre_TOTAL)) ticks over the remove window (t=$bpre_T..$b0_T), expected exactly $ACCRUED (20 a second)"
+[ "$b0_STORED" -le "$ACCRUED" ] \
+    || fail "the bottle still holds $b0_STORED stored ticks after the remove: more than the $ACCRUED ticks re-stored at second boundaries inside the remove->read window, so the remove did not empty the account (pre-remove stored $bpre_STORED at t=$bpre_T, read stored $b0_STORED total $b0_TOTAL at t=$b0_T)"
+echo "  remove window: stored $bpre_STORED (t=$bpre_T total $bpre_TOTAL) -> $b0_STORED (t=$b0_T total $b0_TOTAL); $ACCRUED re-stored at boundaries inside the window"
 ctl wait 200 >/dev/null
 info "$AX" 101 0 b1
 GAIN=$((b1_STORED - b0_STORED))

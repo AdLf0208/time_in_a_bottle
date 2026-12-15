@@ -7,10 +7,11 @@ publishing is approved (ARCHITECTURE.md §8). Clean-room Rust rewrite from the
 mod's behaviour; what the mod does and its evidence are in
 [`FINDINGS.md`](FINDINGS.md).
 
-**Format: the SDK package (2026-11-18), version 0.2.3.** This port was migrated
+**Format: the SDK package (2026-11-18), version 0.2.4.** This port was migrated
 from the retired `.hnmod` container to one flat `.hmod` (mod API `0.2`); the
-current pin is SDK nightly **`0a875da91dbb0fdcb7ba8c42c11341aa229af51a`**
-(2026-11-20) with mixins **`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**. The
+current pin is SDK nightly **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**
+(slice 3 recut; 0.2.3 pinned `0a875da91dbb0fdcb7ba8c42c11341aa229af51a`)
+with mixins **`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**. The
 migration was at `0b14f8a`; slice 2 (campfire family, 0.2.3) repinned to
 `0a875da` (the API-only delta touches no hook this port implements —
 `attack_entity`, `entity_interact`, `hanging_break` gained a leading
@@ -692,8 +693,130 @@ consumed; a grid without the clock and the clock alone both craft nothing.
 | sounds, particles, client renderer | **not ported** — client-tier; §Deviations 5 |
 | JEI/EMI category | **not ported** — integration; the lang key is carried; §Deviations 6 |
 | config file (`ITiabConfig`) | **not ported** — the four defaults are `runtime.rs` constants; §Deviations 4 |
-| `/tiab time` | **tested** — B, F: add/remove drive the account; the reply "Added 60 seconds" is asserted (G) |
+| `/tiab time` | **tested** — B, F: add/remove drive the account (B boundary-accounted since slice 3: total delta exact and stored at most the ticks re-stored inside the remove window); the reply "Added 60 seconds" is asserted (G) |
 | `/tiab info` | **tested** — every phase parses it; it refuses a non-family block (`kind=none`) and a source without reach/permission |
+
+## Slice 3 (0.2.4): phase-B remove-window race fix + recut to 7ec3f5b
+
+Skills: superpowers/using-superpowers,systematic-debugging,test-driven-development,verification-before-completion; BeautifulRust/none (no Rust change; rust-best-practices loaded for the ladder)
+
+Pin: Horizon `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, released launcher 0.2.110 primary.
+Evidence: `ports/_shared/evidence/tiab-phaseb/` (gate log, gate build, gate leg,
+counterfactual) and `ports/_shared/evidence/tiab/repin-7ec3f5b/` (final legs +
+ladder logs). Queue-check first: local slots 5/5 running and 12 waiting at
+dispatch, no tiab orphan lease; compile steps forwarded (Tier R), e2e legs
+local (Tier L).
+
+**The gap it comes from.** Tier G hosted probe run 49437713785 (tiab at flipped
+pin `7ec3f5b`, released launcher 0.2.110 direct): ladder green, phase A exact,
+phase B failed with `tiab 202,101,0 n=4 t=321 stored=20 total=80` /
+`FAIL: the bottle still holds 20 stored ticks after the remove` EXIT:1,
+against phase A `t=309 stored=60 total=60`.
+
+**Gate verdict: harness race, not a product defect (proved locally, logged
+before the fix in `evidence/tiab-phaseb/gate-localize.log`).** The old phase B
+(`tools/e2e.sh` old lines 324-327) issued `tiab time remove @s 9999` then an
+`/tiab info` read and demanded `stored == 0` at window end. `info()` (lines
+176-197) itself spans a chat send, `ctl wait 3` and a messages poll with a
+resend loop, so the window is several ticks at best and unbounded under load.
+Accrual lands on every 20th clock tick (`src/lib.rs:72` gates on
+`clock % 20 == 0`, `:81` accumulates 20; upstream
+`TiabMod.java:119-123` the same `getTickCount() % 20 == 0` gate into
+`TiabItem.tickPlayer(player, 20)`, `TiabItem.java:49-57` adds to stored capped
+and total uncapped). Hosted arithmetic already excludes a broken remove:
+total 60 to 80 is exactly one accrual step while stored went 60 to 20, which
+is only reachable as remove zeroed stored (total untouched, upstream
+`TiabCommand.java:60,83,85,88-91` and port `src/runtime.rs:92-100`,
+`src/lib.rs:224-240`) and one boundary re-stored 20 before the read. Local
+reproduction on current product bytes (scratch copy, manifest pin flip only,
+released 0.2.110 build `native-7ec3f5b-8149edc4fd66`; scratch harness with
+`ctl wait 21` inserted in the window): `a_T=280 stored=60 total=60` then
+remove, wait 21, read `b0_T=316 stored=20 total=100`, FAIL EXIT:1. Boundaries
+280 to 316 are exactly 2, total +40 observed exact, stored 20 is
+post-remove re-accrual only; a broken remove would read 100.
+
+**Fix (harness layer only; `src/` untouched).** `tools/e2e.sh` phase B now
+reads `bpre` before the remove, asserts `bpre_STORED > 0`, then after the
+remove read asserts with the same `(t-1)/20` boundary count `spent_between`
+already used: (1) `b0_TOTAL - bpre_TOTAL == ACCRUED` exactly, which proves
+accrual accounting over the window and that remove leaves total untouched;
+(2) `b0_STORED <= ACCRUED`, equivalently the remove took at least everything
+stored at `bpre` and only post-remove re-accrual may remain. If remove did
+nothing the read is `bpre_STORED + ACCRUED`, which fails (2) since
+`bpre_STORED > 0`; a partial remove fails the same way. The old exact-zero
+case is subsumed (0 <= ACCRUED). Fail-capability was run live, not argued:
+scratch copy of the fixed harness with the remove skipped read
+`stored 80 (t=242) -> 80 (t=246)` with `ACCRUED=0` and failed EXIT:1 with
+`more than the 0 ticks re-stored ... so the remove did not empty the
+account` (`evidence/tiab-phaseb/counterfactual-noremove.log`). Phases D and F
+already used `spent_between` accounting from their post-remove reads and
+needed no change. `fail()` also reprints its FAIL line after the 60-line log
+dump so the verdict sits in the log tail (`check-slice.py` reads tails); no
+assertion path changes. The same file's `PIN_BIN` default moved
+`horizon-11cd443` to `horizon-7ec3f5b` (recut flip below).
+
+**Recut forced by fresh gate evidence.** The first final ladder
+(`evidence/tiab-pipeline/20261215-051643/04-build1.log`) failed the build step
+at the old pin on both placements: forwarded remote and scoped-local each
+answered `game build 0a875da... has no signed SDK ... status code 404`, and
+`check-slice.py` printed INCOMPLETE for the old pin and the missing repin
+evidence dir. A package that cannot be rebuilt at its pin cannot pass the
+ladder, so the recut is part of final bytes (quarryplus recut precedent):
+`horizon-mod.toml` version 0.2.3 to 0.2.4 and `[native] horizon`
+`0a875da...` to `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, plus the `PIN_BIN`
+flip above. No `src/` change at all. Before: 0.2.3, 33,762 B, sha256
+`c5fcfe581c7bc0b0dc1e6bbefa4b2470d3588dcd6c7284d76a033ec50d5f1ab6` (identical
+to registry main). 0.2.4 verified unused against registry main
+(GitLab raw `mods/tiab.toml`: versions 0.2.1 and 0.2.3 only). After package:
+0.2.4, 33,767 B, sha256
+`7058d8a788309365ddce9d8a2a7a0672a728594e08d0f52a829417c469d589a5` (delivered
+at the port root from `target/horizon-mod/tiab.hmod`). Builds are
+byte-identical (pipeline build1/build2 remote PASS plus a third forwarded
+build, same sha256, `evidence/tiab-phaseb/build3.log`); unit 28 passed,
+clippy 0 warnings, fmt clean, `check` and `fits` PASS at `7ec3f5b`
+(`evidence/tiab-pipeline/20261215-060149/`), and `verify-sdk-package.py`
+1/1 PASS on the delivered root package (runtime byte-identical, package
+matches the final tree).
+
+**In game on final bytes** (released launcher build
+`native-7ec3f5b-37b399e19b87`, tiab 0.2.4 at `7ec3f5b`; two consecutive
+default greens required and obtained, flakes would have been kept named):
+final2-default1 `remove window: stored 80 (t=272 total 80) -> 0 (t=276 total
+80); 0 re-stored` then `204 game ticks: stored 0 -> 200 (exactly 200)`, PASS
+EXIT:0. final2-default2 `stored 80 (t=440 total 80) -> 0 (t=445 total 100);
+20 re-stored`, 204 ticks stored 0 to 200 exact, PASS EXIT:0. One window
+crossed its boundary before the remove executed (total +20, stored read 0);
+the hosted case crossed after (stored read 20) and passes the same
+accounting (20 <= 20 with total delta exact). SELFTEST=1: phase B green
+(`stored 80 (t=376 total 80) -> 0 (t=381 total 100); 20 re-stored`), then the
+designed G inversion `FAIL: the campfire's timer advanced 212, expected 213`
+EXIT:1 (verdict repeated at the log tail by the fixed `fail()`). Logs in
+`evidence/tiab-e2e/phaseb-final2-*.log` and copied to
+`evidence/tiab/repin-7ec3f5b/`. The tiab harness takes no screenshots
+(parsed-state only, no rendered output to read); no visual check is claimed.
+
+Changelog for the registry entry (0.2.4):
+
+> 0.2.4 — recut to Horizon 7ec3f5b with released launcher 0.2.110, no
+> behaviour change in the bottle itself. The in-game harness phase B remove
+> check now accounts for the 20-tick accrual boundary inside its read window
+> instead of demanding stored zero at window end: on a slow machine a
+> boundary landing between the remove and its read re-stored 20 ticks and
+> failed the check although the remove had emptied the account (Tier G run
+> 49437713785). The fixed assertion proves the remove took everything stored
+> before it and that total accounting stayed exact, and it still fails when
+> the remove does nothing (run live as a counterfactual). Proven in game
+> twice at the new pin with the self-test inversion failing as required.
+
+**Next slice.** Tier G re-probe of tiab: refresh branch
+`test/github-actions-tiab` with the current template (released launcher
+0.2.110) and this 0.2.4 package at pin `7ec3f5b`, then hosted e2e must print
+the phase B remove-window line with stored at most the accrued bound and end
+PASS EXIT:0, with the SELFTEST leg EXIT:1. It fits Tier G as a second signal
+only (hosted green never counts as acceptance and never publishes); the
+family is the boundary-accounted zero-read this slice fixed, from gap
+`evidence/tiab-phaseb/gate-localize.log` and run 49437713785.
 
 ## Verification
 
