@@ -19,11 +19,45 @@
 use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
-    Compound, HostTransaction, ItemKey, ItemPlace, ItemStack, LevelRef, ServerHost, Tag, Text,
-    Transaction,
+    AttachmentCodec, AttachmentError, AttachmentType, ClientEntitySpec, Compound, ConfigFile,
+    EntityDataItem, Holder, HostTransaction, Identifier, ItemKey, ItemPlace, ItemStack, LevelRef,
+    PlayerRef, RandomSource, ServerHost, Tag, Text, Transaction,
 };
 
-use crate::runtime::{Accelerator, Family, Fire, StoredTime};
+use crate::runtime::{
+    Accelerator, Face, FaceLine, Family, Fire, PersistedAccelerator, Settings, StoredTime,
+};
+
+/// The live settings the server config carries; upstream's defaults until a
+/// config is read (and the last good values if one is malformed).
+static SETTINGS: Mutex<Settings> = Mutex::new(Settings::DEFAULT);
+
+/// The settings the rules run with.
+pub(crate) fn settings() -> Settings {
+    *SETTINGS.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The mod id: the registry key, the config's owner and the resource namespace.
+pub(crate) const MOD_ID: &str = "tiab";
+
+/// Reads one of this mod's config files into the live settings: a valid one
+/// replaces them, a malformed one keeps the last good values (upstream's
+/// corrected defaults). Another mod's config is not ours to read.
+pub(crate) fn read_config(file: &ConfigFile) {
+    if file.mod_id != MOD_ID {
+        return;
+    }
+    let Ok(settings) = Settings::parse(&file.text) else {
+        return;
+    };
+    *SETTINGS.lock().unwrap_or_else(|poison| poison.into_inner()) = settings;
+}
+
+/// The server's config is dropped as its server stops: back to the defaults
+/// until the next world reads its own (upstream's `ModConfigEvent.Unloading`).
+pub(crate) fn reset_settings() {
+    *SETTINGS.lock().unwrap_or_else(|poison| poison.into_inner()) = Settings::DEFAULT;
+}
 
 /// `Registration.TIAB_ITEM`: the bottle's item id.
 pub(crate) const BOTTLE: &str = "tiab:time_in_a_bottle";
@@ -83,6 +117,376 @@ pub(crate) fn set_accelerator(level: LevelRef, pos: [i32; 3], accelerator: Accel
 /// gets a new [`LevelRef`], so its old entries can never run again.
 pub(crate) fn prune(open: &[LevelRef]) {
     running().retain(|running| open.contains(&running.level));
+    loaded_levels().retain(|level| open.contains(level));
+}
+
+/// The levels whose saved accelerators this process has already resumed.
+static LOADED_LEVELS: Mutex<Vec<LevelRef>> = Mutex::new(Vec::new());
+
+fn loaded_levels() -> MutexGuard<'static, Vec<LevelRef>> {
+    LOADED_LEVELS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Every running accelerator in `level`, as the saved form keeps it.
+pub(crate) fn persist_level(host: &mut dyn ServerHost, level: LevelRef) {
+    let records: Vec<([i32; 3], Accelerator)> = running()
+        .iter()
+        .filter(|running| running.level == level)
+        .map(|running| (running.pos, running.accelerator))
+        .collect();
+    let saved = crate::runtime::snapshot(&records);
+    let _ = SAVED_ACCELERATORS.set(host.attachments(), Holder::Level, saved);
+}
+
+/// Resume `level`'s saved accelerators into the running table, once per
+/// level handle: after a restart the table is empty and the level's
+/// attachment is the only record (upstream's entity NBT, per level).
+pub(crate) fn ensure_loaded(host: &mut dyn ServerHost, level: LevelRef) {
+    {
+        let mut loaded = loaded_levels();
+        if loaded.contains(&level) {
+            return;
+        }
+        loaded.push(level);
+    }
+    if let Ok(Some(records)) = SAVED_ACCELERATORS.get_existing(host.attachments(), Holder::Level) {
+        for (pos, accelerator) in crate::runtime::restore(&records, settings()) {
+            set_accelerator(level, pos, accelerator);
+        }
+    }
+}
+
+/// The level's accelerators as its saved attachment: one codec-backed value
+/// per level, so a channel's budget survives a relaunch exactly as
+/// upstream's entity NBT does (the powah ender-network shape).
+static SAVED_ACCELERATORS: AttachmentType<Vec<PersistedAccelerator>> = AttachmentType {
+    namespace: "tiab",
+    name: "accelerators",
+    default: Vec::new,
+    codec: Some(AttachmentCodec {
+        encode: encode_accelerators,
+        decode: decode_accelerators,
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
+#[expect(
+    clippy::ptr_arg,
+    reason = "the attachment codec signature takes &Vec<PersistedAccelerator>"
+)]
+fn encode_accelerators(records: &Vec<PersistedAccelerator>) -> Result<Compound, AttachmentError> {
+    let entries: Vec<Tag> = records
+        .iter()
+        .map(|record| {
+            Tag::compound([
+                ("x", Tag::Int(record.pos[0])),
+                ("y", Tag::Int(record.pos[1])),
+                ("z", Tag::Int(record.pos[2])),
+                ("rate", Tag::Int(record.rate)),
+                ("remaining", Tag::Int(record.remaining)),
+            ])
+        })
+        .collect();
+    match Tag::compound([("accelerators", Tag::List(entries))]) {
+        Tag::Compound(root) => Ok(root),
+        _ => Err(AttachmentError::Encode),
+    }
+}
+
+fn decode_accelerators(root: &Compound) -> Result<Vec<PersistedAccelerator>, AttachmentError> {
+    let Some(value) = root.get(&"accelerators".into()) else {
+        return Ok(Vec::new());
+    };
+    let Tag::List(entries) = value else {
+        return Err(AttachmentError::Decode);
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let Tag::Compound(entry) = entry else {
+            return Err(AttachmentError::Decode);
+        };
+        let int = |key: &str| match entry.get(&key.into()) {
+            Some(Tag::Int(value)) => Some(*value),
+            _ => None,
+        };
+        let (Some(x), Some(y), Some(z), Some(rate), Some(remaining)) =
+            (int("x"), int("y"), int("z"), int("rate"), int("remaining"))
+        else {
+            return Err(AttachmentError::Decode);
+        };
+        records.push(PersistedAccelerator {
+            pos: [x, y, z],
+            rate,
+            remaining,
+        });
+    }
+    Ok(records)
+}
+
+/// One viewer's floating text for one accelerator: the fake entity id that
+/// viewer's client holds, the face and line it draws and the text it currently
+/// shows.
+struct FakeText {
+    level: LevelRef,
+    pos: [i32; 3],
+    viewer: PlayerRef,
+    face: Face,
+    slot: u8,
+    id: i32,
+    shown: String,
+    color: &'static str,
+    /// The VECTOR3 scale its text-display was spawned with.
+    scale: [f32; 3],
+    /// Where its text-display was spawned, relative to the block's minimum
+    /// corner: the padded anchor the face line carries.
+    anchor: [f64; 3],
+}
+
+/// Every floating text currently shown, by viewer and block.
+static FAKE_TEXTS: Mutex<Vec<FakeText>> = Mutex::new(Vec::new());
+
+fn fake_texts() -> MutexGuard<'static, Vec<FakeText>> {
+    FAKE_TEXTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The last fake-text spawn refusal, for the `/tiab info` readout.
+static LAST_FAKE_REFUSAL: Mutex<String> = Mutex::new(String::new());
+
+fn last_fake_refusal() -> String {
+    LAST_FAKE_REFUSAL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+/// `EntityDataSerializers` wire ids at this pin (`horizon-protocol`
+/// entity_data): BYTE, COMPONENT and VECTOR3. The scale is a VECTOR3 at index
+/// 12, exactly as the pin's own text-display writer sends it
+/// (`horizon-client/src/text_display.rs:233`), decoded as three big-endian
+/// `f32` (`read_value`).
+const SERIALIZER_BYTE: i32 = 0;
+const SERIALIZER_COMPONENT: i32 = 5;
+const SERIALIZER_VECTOR3: i32 = 39;
+
+/// A text component's wire form: network NBT for
+/// `{"text":"<text>","color":"<color>"}`, as the COMPONENT serializer reads it
+/// (`Value::Text` writes `w.nbt`). The pin's network NBT is root-nameless
+/// (`read_network`: tag id then payload, `write_network_into` with
+/// `name: None`), so there is no root name here: a rooted compound misparses as
+/// an empty compound and the text silently renders nothing (runs
+/// 49659496649/49666186003, where a summoned control rendered and the fake did
+/// not). The text needs no escaping (digits, `s` and `x` only).
+fn component_wire(text: &str, color: &str) -> Vec<u8> {
+    let mut out = vec![0x0a];
+    for (key, value) in [("color", color), ("text", text)] {
+        out.push(0x08);
+        out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    out.push(0x00);
+    out
+}
+
+/// A VECTOR3 value's wire form: three big-endian `f32`, as the pin's
+/// `EntityDataSerializers.VECTOR3` reads them.
+fn scale_wire(scale: [f32; 3]) -> Vec<u8> {
+    scale.iter().flat_map(|value| value.to_be_bytes()).collect()
+}
+
+/// The fake `minecraft:text_display` for one face line over `pos`: fixed
+/// billboard text (index 15 BYTE = 0) turned to read from that face (the
+/// spec's yaw/pitch), anchored just outside it (index 23 COMPONENT = the text)
+/// at upstream's font scale (index 12 VECTOR3 = 0.02 on every axis).
+/// Upstream's `BlockFaceTextRenderer` draws both lines on every face at
+/// `z = 0.51` from the block centre.
+fn text_display_spec(pos: [i32; 3], line: &FaceLine) -> Option<ClientEntitySpec> {
+    let kind = Identifier::parse("minecraft:text_display").ok()?;
+    let mut spec = ClientEntitySpec::new(
+        kind,
+        [
+            f64::from(pos[0]) + line.position[0],
+            f64::from(pos[1]) + line.position[1],
+            f64::from(pos[2]) + line.position[2],
+        ],
+    );
+    spec.yaw = line.yaw;
+    spec.pitch = line.pitch;
+    spec.data = vec![
+        EntityDataItem::new(
+            12,
+            SERIALIZER_VECTOR3,
+            scale_wire(crate::runtime::TEXT_SCALE_VECTOR),
+        ),
+        EntityDataItem::new(15, SERIALIZER_BYTE, vec![0]),
+        EntityDataItem::new(
+            23,
+            SERIALIZER_COMPONENT,
+            component_wire(&line.line.text, line.line.color),
+        ),
+    ];
+    Some(spec)
+}
+
+/// Show every viewer in `level` the floating remaining-time text on every face
+/// of each running accelerator there, and take away the rest.
+///
+/// The pin cannot spawn a vanilla display entity server-side
+/// (`level_spawn_entity` takes declared general types and mobs only), so
+/// the text is a per-client fake `text_display` per viewer, one per face and
+/// line. There is no data-update call for a fake entity, so a changed digit
+/// is a remove+respawn; a viewer who changes level forgets the fake and the
+/// next tick's sync spawns it again.
+pub(crate) fn sync_floating_texts(host: &mut dyn ServerHost, level: LevelRef) {
+    let desired: Vec<([i32; 3], FaceLine)> = running()
+        .iter()
+        .filter(|running| running.level == level)
+        .flat_map(|running| {
+            crate::runtime::face_lines(running.accelerator.remaining, running.accelerator.rate)
+                .into_iter()
+                .map(|line| (running.pos, line))
+        })
+        .collect();
+    let viewers: Vec<PlayerRef> = host
+        .players()
+        .server_players()
+        .into_iter()
+        .filter(|viewer| viewer.level(&*host) == Some(level))
+        .collect();
+    let mut fakes = fake_texts();
+    fakes.retain(|fake| {
+        if fake.level != level {
+            return true;
+        }
+        let keep = viewers.contains(&fake.viewer)
+            && desired.iter().any(|(pos, line)| {
+                *pos == fake.pos
+                    && line.face == fake.face
+                    && line.line.slot == fake.slot
+                    && line.line.text == fake.shown
+                    && line.line.color == fake.color
+            });
+        if !keep {
+            let _ = fake.viewer.remove_client_entity(host, fake.id);
+        }
+        keep
+    });
+    for (pos, line) in &desired {
+        for viewer in &viewers {
+            if fakes.iter().any(|fake| {
+                fake.pos == *pos
+                    && fake.face == line.face
+                    && fake.slot == line.line.slot
+                    && fake.viewer == *viewer
+            }) {
+                continue;
+            }
+            let Some(spec) = text_display_spec(*pos, line) else {
+                continue;
+            };
+            match viewer.spawn_client_entity(host, spec) {
+                Ok(id) => {
+                    *LAST_FAKE_REFUSAL
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = "ok".to_owned();
+                    fakes.push(FakeText {
+                        level,
+                        pos: *pos,
+                        viewer: *viewer,
+                        face: line.face,
+                        slot: line.line.slot,
+                        id,
+                        shown: line.line.text.clone(),
+                        color: line.line.color,
+                        scale: crate::runtime::TEXT_SCALE_VECTOR,
+                        anchor: line.position,
+                    });
+                }
+                Err(refusal) => {
+                    *LAST_FAKE_REFUSAL
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = format!("{refusal:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The use sound's dispatches as the listener saw them: lifetime counts per
+/// side and the last pitch each side asked for, so a delta is exact however
+/// many sounds came before.
+#[derive(Clone, Debug, Default)]
+struct SoundLog {
+    server_count: u32,
+    client_count: u32,
+    last_server: Option<(f32, [f64; 3])>,
+    last_client: Option<f32>,
+}
+
+/// The dispatches of the use sound, oldest evidence dropped: the counts are
+/// lifetime, the pitches the last each side asked for.
+static HEARD: Mutex<SoundLog> = Mutex::new(SoundLog {
+    server_count: 0,
+    client_count: 0,
+    last_server: None,
+    last_client: None,
+});
+
+impl SoundLog {
+    /// Counts one dispatch of the use sound on its side.
+    fn record(&mut self, server: bool, pitch: f32, position: [f64; 3]) {
+        if server {
+            self.server_count += 1;
+            self.last_server = Some((pitch, position));
+        } else {
+            self.client_count += 1;
+            self.last_client = Some(pitch);
+        }
+    }
+
+    /// The readout: `sndn=<server>/<client> snds=<pitch>@<x,y,z> sndc=<pitch>`.
+    /// A side that never dispatched reads `-`.
+    fn summary(&self) -> String {
+        let pitch = |pitch: Option<f32>| {
+            pitch.map_or_else(|| "-".to_owned(), |pitch| format!("{pitch:.6}"))
+        };
+        let at = self.last_server.map_or_else(
+            || "-".to_owned(),
+            |(pitch, at)| format!("{pitch:.6}@{:.1},{:.1},{:.1}", at[0], at[1], at[2]),
+        );
+        format!(
+            "sndn={}/{} snds={at} sndc={}",
+            self.server_count,
+            self.client_count,
+            pitch(self.last_client)
+        )
+    }
+}
+
+/// Records one `play_level_sound_at_position` dispatch of the use sound; other
+/// sounds are ignored (the arena has no note blocks, so every harp is ours).
+pub(crate) fn record_heard_sound(server: bool, sound: &str, pitch: f32, position: [f64; 3]) {
+    if sound != crate::runtime::USE_SOUND {
+        return;
+    }
+    HEARD
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .record(server, pitch, position);
+}
+
+/// The sound listener's readout for `/tiab info`; see [`SoundLog::summary`].
+pub(crate) fn sound_summary() -> String {
+    HEARD
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .summary()
 }
 
 /// The levels whose accelerators moved this tick, and each one's entries.
@@ -134,14 +538,17 @@ pub(crate) fn set_stored(stack: &mut ItemStack, time: StoredTime) -> bool {
     stack.apply_components(&patch).is_ok()
 }
 
-/// The first bottle in the main inventory; upstream's `findTiabItem` reads
-/// `getInventory().items` (36 slots) in order.
+/// The first bottle the account follows: the 36 main inventory slots in
+/// order (upstream's `findTiabItem` reads `getInventory().items`), else the
+/// off hand (deviation: a bottle carried only there still stores ticks, and
+/// `/tiab time` reaches it). `inventory_tick` numbers the off hand -106; the
+/// `ctl inventory` readout prints it as slot 504.
 pub(crate) fn first_bottle_slot(
     host: &mut dyn ServerHost,
     player: u128,
     bottle: ItemKey,
 ) -> Option<i32> {
-    (0..36).find(|slot| {
+    crate::runtime::account_slots().find(|slot| {
         ItemPlace::PlayerSlot {
             player,
             slot: *slot,
@@ -219,7 +626,8 @@ pub(crate) fn family_at(
     pos: [i32; 3],
 ) -> Option<Family> {
     let block = level.block(host, pos)?;
-    crate::runtime::accelerated_family(&block.id(&*host))
+    let has_entity = host.block_entity(level, pos).is_some();
+    crate::runtime::target_family(&block.id(&*host), has_entity)
 }
 
 /// Whether the block at `pos` is in `#tiab:un_acceleratable`.
@@ -245,6 +653,7 @@ pub(crate) fn accelerate(
     match family_at(host, level, pos) {
         Some(Family::Furnace) => fast_forward_furnace(host, level, pos, extra),
         Some(Family::Campfire) => fast_forward_campfire(host, level, pos, extra),
+        Some(Family::RandomTick) => fast_forward_random_tick(host, level, pos, extra),
         None => false,
     }
 }
@@ -328,6 +737,38 @@ fn fast_forward_campfire(
     entity.merge_data(host, patch).unwrap_or(false)
 }
 
+/// `extra` accelerated iterations of upstream's random-tick roll on the block
+/// at `pos`: each draws the level random in `0..1365`, and a zero runs the
+/// host's `block_random_tick` once. The host gates that call on the state's
+/// random-tick flag, so a block that does not tick randomly simply never
+/// changes (the stated deviation in `notes.md` §Deviations 2).
+fn fast_forward_random_tick(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    extra: i32,
+) -> bool {
+    if extra <= 0 {
+        return false;
+    }
+    let Some(draws) = level.with_random(host, |random| {
+        (0..extra)
+            .map(|_| {
+                random
+                    .next_int_bound(crate::runtime::RANDOM_TICK_CHANCE)
+                    .unwrap_or(1)
+            })
+            .collect::<Vec<i32>>()
+    }) else {
+        return false;
+    };
+    let hits = crate::runtime::random_tick_hits(&draws);
+    for _ in 0..hits {
+        level.block_random_tick(host, pos);
+    }
+    hits > 0
+}
+
 /// A four-entry integer array from a block entity's saved data (`CookingTimes` and its totals).
 fn int_array(data: &Compound, key: &str) -> Option<[i32; CAMPFIRE_SLOTS]> {
     match data.get(&key.into()) {
@@ -381,13 +822,65 @@ pub(crate) fn info_line(
         .and_then(|slot| account_in_slot(host, player, slot))
         .unwrap_or(StoredTime::EMPTY);
     let target = target_state(host, level, pos);
+    // The block tag the click path reads: 1 when this block is in
+    // `#tiab:un_acceleratable` (the info readout makes the tag's membership
+    // itself observable, not only its effect on the click).
+    let tagged = i32::from(un_acceleratable(host, level, pos));
     let accelerator = accelerator_at(level, pos).map_or_else(
         || "none".to_owned(),
         |accelerator| format!("{}x{}", accelerator.rate, accelerator.remaining),
     );
     let clock = level.day_time(&*host).unwrap_or(-1);
+    let settings = settings();
+    // One guard for the whole readout: `FAKE_TEXTS` is not reentrant.
+    let fake_guard = fake_texts();
+    let mut shown: Vec<(u8, String)> = fake_guard
+        .iter()
+        .filter(|fake| fake.level == level && fake.pos == pos)
+        .map(|fake| (fake.slot, format!("{}/{}", fake.shown, fake.color)))
+        .collect();
+    shown.sort();
+    shown.dedup();
+    let faketext = shown
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("+");
+    let fakes = fake_guard
+        .iter()
+        .filter(|fake| fake.level == level && fake.pos == pos)
+        .count();
+    let faces = Face::ALL
+        .iter()
+        .filter(|face| {
+            fake_guard
+                .iter()
+                .any(|fake| fake.level == level && fake.pos == pos && fake.face == **face)
+        })
+        .map(|face| face.name())
+        .collect::<Vec<_>>()
+        .join(",");
+    let scales: Vec<[f32; 3]> = fake_guard
+        .iter()
+        .filter(|fake| fake.level == level && fake.pos == pos)
+        .map(|fake| fake.scale)
+        .collect();
+    let fakescale = crate::runtime::scale_readout(&scales);
+    // The anchors in face then line order, so the first entry is the first
+    // face line: upstream centres each line by its own padding.
+    let mut anchors: Vec<(Face, u8, [f64; 3])> = fake_guard
+        .iter()
+        .filter(|fake| fake.level == level && fake.pos == pos)
+        .map(|fake| (fake.face, fake.slot, fake.anchor))
+        .collect();
+    anchors.sort_by_key(|(face, slot, _)| (*face, *slot));
+    anchors.dedup_by_key(|(face, slot, _)| (*face, *slot));
+    let anchors: Vec<[f64; 3]> = anchors.into_iter().map(|(_, _, anchor)| anchor).collect();
+    let fakeanchor = crate::runtime::anchor_readout(&anchors);
+    drop(fake_guard);
+    let sounds = sound_summary();
     format!(
-        "tiab {},{},{} n={sequence} t={clock} stored={} total={} kind={} cook={} ct={} out={} lit={} acc={accelerator}",
+        "tiab {},{},{} n={sequence} t={clock} stored={} total={} tagged={tagged} kind={} cook={} ct={} out={} lit={} cfg_use={} cfg_maxrate={} cfg_ticks={} cfg_maxstored={} acc={accelerator} {sounds} fakes={fakes} faketext={faketext} faces={faces} fakeanchor={fakeanchor} fakescale={fakescale} fakeerr={}",
         pos[0],
         pos[1],
         pos[2],
@@ -397,7 +890,12 @@ pub(crate) fn info_line(
         target.cook,
         target.total,
         target.out,
-        target.lit
+        target.lit,
+        settings.each_use_ticks(),
+        settings.max_rate(),
+        settings.ticks_const,
+        settings.max_stored_time,
+        last_fake_refusal()
     )
 }
 
@@ -469,13 +967,20 @@ fn target_state(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> Ta
                 lit,
             }
         }
+        Family::RandomTick => TargetState {
+            kind: "random",
+            cook: -1,
+            total: 0,
+            out: 0,
+            lit: 0,
+        },
     }
 }
 
 /// The two `%s` halves of a `HH:MM:SS` clock, as the carried lang keys take
 /// them.
 pub(crate) fn clock_parts(ticks: i32) -> [Text; 3] {
-    let clock = StoredTime::clock_text(ticks);
+    let clock = StoredTime::clock_text(ticks, settings());
     let mut parts = clock.split(':');
     let mut next = || Text::literal(parts.next().unwrap_or("00").to_owned());
     [next(), next(), next()]
@@ -526,5 +1031,26 @@ mod tests {
         assert_eq!(fast_forward(10, 200, 0, 63), None);
         assert_eq!(fast_forward(10, 0, 100, 63), None);
         assert_eq!(fast_forward(10, 1, 100, 63), None);
+    }
+
+    /// The sound counts are lifetime, not a window: more dispatches than any
+    /// window keeps still count, and the last pitch is the newest. (A first
+    /// hosted run counted a capped ring and its delta saturated at 4/4, so the
+    /// upgrade assertion read 0 new sounds; this pins the corrected readout.)
+    #[test]
+    fn the_sound_counts_are_lifetime_and_the_last_pitch_is_newest() {
+        assert_eq!(SoundLog::default().summary(), "sndn=0/0 snds=- sndc=-");
+        let mut log = SoundLog::default();
+        for step in 0..12 {
+            let pitch = 0.5 + step as f32;
+            log.record(true, pitch, [f64::from(step), 0.0, 0.0]);
+            log.record(false, pitch, [f64::from(step), 0.0, 0.0]);
+        }
+        assert_eq!(log.server_count, 12);
+        assert_eq!(log.client_count, 12);
+        assert_eq!(
+            log.summary(),
+            "sndn=12/12 snds=11.500000@11.0,0.0,0.0 sndc=11.500000"
+        );
     }
 }
