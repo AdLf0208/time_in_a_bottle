@@ -21,10 +21,12 @@ pub mod runtime;
 use std::sync::OnceLock;
 
 use mod_api::{
-    self, ClientHost, Command, ComponentTypesEvent, Flow, Hooks, HostSide, HostTransaction,
+    self, ClientHost, Command, ComponentTypesEvent, Config, ConfigKind, ConfigLoadingEvent,
+    ConfigReloadingEvent, ConfigUnloadingEvent, Flow, Hooks, HostSide, HostTransaction,
     InteractionResult, InventoryTickEvent, ItemKey, ItemPart, ItemPlace, LevelTickPostEvent,
-    PlayerCommandEvent, RegisterCommandsEvent, Registrar, RegistrationContext,
-    RightClickBlockEvent, ServerHost, Text, TooltipEvent,
+    PlayLevelSoundAtPositionEvent, PlayerCommandEvent, RegisterCommandsEvent, RegisterConfigsEvent,
+    Registrar, RegistrationContext, RightClickBlockEvent, ServerHost, SoundSource, Text,
+    TooltipEvent,
 };
 
 use crate::glue::{
@@ -32,7 +34,9 @@ use crate::glue::{
     family_at, first_bottle_slot, info_line, set_accelerator, store_in_slot, stored, take_for,
     un_acceleratable,
 };
-use crate::runtime::{Accelerator, TICKS_CONST, accelerated_family, seconds_to_ticks};
+use crate::runtime::{
+    Accelerator, TOOLTIP_STORED_KEY, TOOLTIP_TOTAL_KEY, seconds_to_ticks, tagged_target,
+};
 
 /// The mod's session state: the bottle's registry key, needed to recognise the
 /// carried stack from a global hook.
@@ -69,7 +73,8 @@ impl ItemPart for Bottle {
         let Some(clock) = level.day_time(&*host) else {
             return;
         };
-        if clock % i64::from(TICKS_CONST) != 0 {
+        let settings = glue::settings();
+        if clock % i64::from(settings.ticks_const) != 0 {
             return;
         }
         if first_bottle_slot(host, uuid, self.key) != Some(event.slot) {
@@ -78,7 +83,7 @@ impl ItemPart for Bottle {
         let Some(before) = account_in_slot(host, uuid, event.slot) else {
             return;
         };
-        let after = before.accumulate(TICKS_CONST);
+        let after = before.accumulate(settings.ticks_const, settings);
         if after == before {
             return;
         }
@@ -92,17 +97,11 @@ impl ItemPart for Bottle {
         }
         let time = stored(event.stack);
         event.lines.push((
-            Text::translate(
-                "item.tiab.time_in_a_bottle.tooltip.stored_time",
-                clock_parts(time.stored).to_vec(),
-            ),
+            Text::translate(TOOLTIP_STORED_KEY, clock_parts(time.stored).to_vec()),
             0xFF55_FF55,
         ));
         event.lines.push((
-            Text::translate(
-                "item.tiab.time_in_a_bottle.tooltip.total_accumulated_time",
-                clock_parts(time.total).to_vec(),
-            ),
+            Text::translate(TOOLTIP_TOTAL_KEY, clock_parts(time.total).to_vec()),
             0xFFAA_AAAA,
         ));
     }
@@ -121,6 +120,33 @@ impl Hooks for Mod {
         let key = r.item_key(BOTTLE);
         let _ = self.bottle.set(key);
         r.item_part(key, Bottle { key });
+    }
+
+    /// The server config upstream keeps: its four `ITiabConfig` values
+    /// (NeoForge's `ModConfig.Type.SERVER`), written to `config/tiab-server.toml`
+    /// when missing.
+    fn register_configs(&self, _host: HostSide, event: &mut RegisterConfigsEvent<'_>) {
+        event.configs.push(Config::new(
+            glue::MOD_ID,
+            ConfigKind::Server,
+            runtime::DEFAULT_CONFIG,
+        ));
+    }
+
+    /// The config was read: the four values it carries are live from now on.
+    fn config_loading(&self, _host: HostSide, event: &mut ConfigLoadingEvent<'_>) {
+        glue::read_config(event.config);
+    }
+
+    /// The file changed on disk: its new text replaces the live values.
+    fn config_reloading(&self, _host: HostSide, event: &mut ConfigReloadingEvent<'_>) {
+        glue::read_config(event.config);
+    }
+
+    /// The server stopped and its config was dropped: the defaults until the
+    /// next world reads its own.
+    fn config_unloading(&self, _host: &mut dyn ServerHost, _event: &mut ConfigUnloadingEvent<'_>) {
+        glue::reset_settings();
     }
 
     /// `/tiab time add|remove <player> <seconds>` (upstream's permission level
@@ -200,7 +226,7 @@ impl Hooks for Mod {
             ));
             return Flow::Cancel;
         }
-        if !matches!(*target, "@s" | "@p") && *target != event.name {
+        if !runtime::target_is_acting(target, event.name) {
             event.replies.push(Text::literal(
                 "Only the acting player can be targeted at this pin",
             ));
@@ -221,9 +247,10 @@ impl Hooks for Mod {
         let Some(time) = account_in_slot(host, event.player, slot) else {
             return Flow::Cancel;
         };
-        let ticks = seconds_to_ticks(seconds);
+        let settings = glue::settings();
+        let ticks = seconds_to_ticks(seconds, settings);
         let after = if add {
-            time.accumulate(ticks)
+            time.accumulate(ticks, settings)
         } else {
             time.remove(ticks)
         };
@@ -231,7 +258,7 @@ impl Hooks for Mod {
         let verb = if add { "Added" } else { "Removed" };
         event.replies.push(Text::literal(format!(
             "{verb} {} seconds",
-            ticks / TICKS_CONST
+            ticks / settings.ticks_const
         )));
         event.replies.push(Text::literal(if add {
             "Time added to bottle!"
@@ -261,13 +288,13 @@ impl Hooks for Mod {
         let Some(level) = host.level(event.click.dimension.key().id()) else {
             return Flow::Continue;
         };
+        glue::ensure_loaded(host, level);
         // Upstream answers FAIL for a block with no ticker and no random tick, and for the
-        // `#tiab:un_acceleratable` tag: the block's own use runs (a furnace opens). The families
-        // this port can drive are the furnace's and the campfire's timers (notes.md gap 2).
-        let acceleratable = level
-            .block(&*host, pos)
-            .is_some_and(|block| accelerated_family(&block.id(&*host)).is_some());
-        if !acceleratable || un_acceleratable(host, level, pos) {
+        // `#tiab:un_acceleratable` tag: the block's own use runs (a furnace opens). This port
+        // drives the furnace and campfire timers and, for a block with no block entity, the
+        // random-tick roll; a block entity outside those families stays a FAIL (notes.md gap 2).
+        let family = glue::family_at(host, level, pos);
+        if tagged_target(family, un_acceleratable(host, level, pos)).is_none() {
             return Flow::Continue;
         }
         let uuid = event.click.player;
@@ -283,17 +310,18 @@ impl Hooks for Mod {
             return Flow::Continue;
         };
         let time = stored(&held);
+        let settings = glue::settings();
         let (cost, upgraded) = match accelerator_at(level, pos) {
             Some(current) => {
-                let Some(upgraded) = current.upgrade() else {
+                let Some(upgraded) = current.upgrade(settings) else {
                     // At the 128x ceiling upstream answers SUCCESS and changes
                     // nothing.
                     *event.cancellation_result = InteractionResult::Success;
                     return Flow::Cancel;
                 };
-                (upgraded.upgrade_cost(), Some(upgraded))
+                (upgraded.upgrade_cost(settings), Some(upgraded))
             }
-            None => (Accelerator::new().upgrade_cost(), None),
+            None => (Accelerator::new(settings).upgrade_cost(settings), None),
         };
         let paid = if creative {
             Some(time)
@@ -315,9 +343,42 @@ impl Hooks for Mod {
             })
             .ok();
         }
-        set_accelerator(level, pos, upgraded.unwrap_or_else(Accelerator::new));
+        set_accelerator(
+            level,
+            pos,
+            upgraded.unwrap_or_else(|| Accelerator::new(settings)),
+        );
+        glue::persist_level(host, level);
+        // Upstream's `CommonSoundHelper.playSound`: the note-block harp at the
+        // clicked block, its note the new rate's, in the blocks source.
+        let rate = upgraded.map_or(1, |upgraded| upgraded.rate);
+        level.play_sound(
+            host,
+            runtime::USE_SOUND,
+            runtime::sound_position(pos),
+            SoundSource::Blocks,
+            runtime::USE_SOUND_VOLUME,
+            runtime::use_sound_pitch(rate),
+        );
         *event.cancellation_result = InteractionResult::Success;
         Flow::Cancel
+    }
+
+    /// The level's own sound dispatch, recorded for `/tiab info` so the harness
+    /// can assert in game that a use played its sound (and a refused one did
+    /// not). A pure observer: it never changes a sound.
+    fn play_level_sound_at_position(
+        &self,
+        host: HostSide,
+        event: &mut PlayLevelSoundAtPositionEvent<'_>,
+    ) -> Flow {
+        glue::record_heard_sound(
+            matches!(host, HostSide::Server(_)),
+            &event.sound.to_string(),
+            event.pitch,
+            event.position,
+        );
+        Flow::Continue
     }
 
     /// After the level's own tick pass: every accelerator in this level spends
@@ -328,12 +389,29 @@ impl Hooks for Mod {
         };
         let level = event.level;
         glue::prune(&host.levels().list_levels());
+        glue::ensure_loaded(host, level);
+        let due = take_for(level);
+        let had_due = !due.is_empty();
         let mut kept = Vec::new();
-        for (pos, accelerator) in take_for(level) {
+        for (pos, accelerator) in due {
             // Upstream removes the accelerator when the target stops being
-            // tickable or joins the block tag.
-            if un_acceleratable(host, level, pos) || family_at(host, level, pos).is_none() {
-                continue;
+            // tickable or joins the block tag - but an unloaded chunk is not
+            // "stops being tickable": upstream's entity in an unloaded chunk is
+            // neither ticked nor removed, so this one waits, unchanged, and
+            // resumes when the chunk loads again.
+            match runtime::target_tick(
+                glue::target_loaded(host, level, pos),
+                tagged_target(
+                    family_at(host, level, pos),
+                    un_acceleratable(host, level, pos),
+                ),
+            ) {
+                runtime::TargetTick::Wait => {
+                    kept.push((pos, accelerator));
+                    continue;
+                }
+                runtime::TargetTick::Drop => continue,
+                runtime::TargetTick::Run => {}
             }
             let (block_ticks, next) = accelerator.run_tick();
             glue::accelerate(host, level, pos, extra_block_ticks(block_ticks));
@@ -344,5 +422,9 @@ impl Hooks for Mod {
         for (pos, accelerator) in kept {
             set_accelerator(level, pos, accelerator);
         }
+        if had_due {
+            glue::persist_level(host, level);
+        }
+        glue::sync_floating_texts(host, level);
     }
 }
