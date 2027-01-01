@@ -66,7 +66,9 @@ impl ItemPart for Bottle {
         let Some(level) = player.level(&*host) else {
             return;
         };
-        let Some(clock) = level.day_time(&*host) else {
+        // The world's age, not its time of day: with the sun standing still every tick or none
+        // was the end of a second.
+        let Some(clock) = level.game_time(&*host) else {
             return;
         };
         if clock % i64::from(TICKS_CONST) != 0 {
